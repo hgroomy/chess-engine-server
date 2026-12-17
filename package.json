@@ -1,1 +1,15 @@
-{"name":"chess-engine-render-server","version":"1.0.0","private":true,"type":"module","scripts":{"start":"node server.js","test":"node test-engine.js"},"engines":{"node":">=20"}}
+{
+  "name": "chess-engine-server",
+  "version": "5.0.0",
+  "private": true,
+  "description": "Stockfish 19 chess engine API for Supabase Edge Functions (12 difficulty levels)",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "build": "node server/build.js",
+    "fetch-stockfish": "node tools/fetch-stockfish.js",
+    "test": "node server/build.js && node tools/fetch-stockfish.js && node tests/server-smoke.js",
+    "calibrate": "node server/build.js && node tools/calibrate.js",
+    "puzzles": "node server/build.js && node tools/make-puzzles.js",
+    "deploy": "supabase functions deploy chess-engine --no-verify-jwt"
+  }
+}

@@ -1,0 +1,6 @@
+# Supabase CLI settings used by `supabase functions deploy`.
+project_id = "chess-engine-server"
+
+[functions.chess-engine]
+# The PWA calls the function without a key (public engine API).
+verify_jwt = false
