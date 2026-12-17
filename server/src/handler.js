@@ -11,21 +11,41 @@ const CORS_HEADERS = {
 let enginePromise = null;
 let engineError = null;
 
+/**
+ * CPU limit of this worker. Supabase's hosted runtime (SB_REGION / SB_EXECUTION_ID are set
+ * there) stops a worker at ~2 s of CPU; a plain Deno server has no such limit.
+ * ENGINE_WORKER_CPU_MS overrides it (0 = no limit).
+ */
+function workerCpuLimit() {
+  const env = (k) => { try { return Deno.env.get(k); } catch (e) { return undefined; } };
+  const set = env('ENGINE_WORKER_CPU_MS');
+  if (set !== undefined && set !== '') { const n = Number(set); return n > 0 ? n : Infinity; }
+  return env('SB_REGION') || env('SB_EXECUTION_ID') ? CORE.BUDGET.workerCpuMs : Infinity;
+}
+// One worker = one isolate = one ledger: requests served together share the CPU limit.
+const LEDGER = new CORE.CpuLedger(workerCpuLimit());
+
 function getEngine() {
   if (!enginePromise) {
     enginePromise = CORE.Stockfish.create().then(
-      (sf) => { engineError = null; return sf; },
+      (sf) => { engineError = null; LEDGER.charge(sf.timings.cpuMs); return sf; },
       (e) => { engineError = String((e && e.message) || e); enginePromise = null; throw e; },
     );
   }
   return enginePromise;
 }
 
-function json(status, obj) {
+function json(status, obj, extraHeaders) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(extraHeaders || {}) },
   });
+}
+
+/** 503 with a retry hint: this worker has no CPU left for the request (a retry gets a fresh one). */
+function busy(r) {
+  return json(503, { ok: false, busy: true, error: r.error, retryAfterMs: r.retryAfterMs },
+    { 'Retry-After': String(Math.max(1, Math.ceil(r.retryAfterMs / 1000))) });
 }
 
 const errText = (e) => String((e && e.message) || e).slice(0, 300);
@@ -71,11 +91,13 @@ async function handle(req) {
     } else {
       info.engineReady = !!enginePromise && !engineError;
     }
+    info.cpu = LEDGER.snapshot();
     info.elapsedMs = Math.round(performance.now() - t0);
     return json(200, info);
   }
 
   if (req.method !== 'POST') return json(405, { ok: false, error: 'GET 또는 POST만 지원합니다.' });
+  LEDGER.charge(CORE.BUDGET.requestCpuMs);
 
   let body;
   try {
@@ -105,11 +127,14 @@ async function handle(req) {
     return json(503, { ok: false, error: '엔진을 불러오지 못했습니다: ' + errText(e) });
   }
 
+  // The request's signal fires when the client goes away: its search stops early.
+  const env = { ledger: LEDGER, signal: req.signal || null };
   try {
     let r;
-    if (action === 'move') r = await CORE.playMove(sf, body);
-    else if (action === 'analyze') r = await CORE.analyze(sf, body);
-    else r = await CORE.evaluateBatch(sf, body);
+    if (action === 'move') r = await CORE.playMove(sf, body, undefined, env);
+    else if (action === 'analyze') r = await CORE.analyze(sf, body, env);
+    else r = await CORE.evaluateBatch(sf, body, env);
+    if (r.busy) return busy(r);
     if (r.error) return json(r.status || 400, { ok: false, error: r.error });
     const elapsedMs = Math.round(performance.now() - t0);
     if (legacy) {
@@ -120,6 +145,7 @@ async function handle(req) {
     }
     return json(200, { ok: true, ...r.data, engine: sf.name, version: CORE.API_VERSION, elapsedMs });
   } catch (e) {
+    if (e && e.aborted) return json(499, { ok: false, error: '요청이 취소되었습니다.' });
     if (sf.broken) enginePromise = null;
     return json(500, { ok: false, error: '엔진 실행 오류: ' + errText(e) });
   }

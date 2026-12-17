@@ -24,7 +24,7 @@
  * runtime from public mirrors and verified against pinned SHA-256 hashes before use.
  */
 
-const API_VERSION = '5.0.0';
+const API_VERSION = '5.1.0';
 
 const SF_VERSION = '19.0.2';
 const SF_FILES = {
@@ -40,12 +40,20 @@ const SF_SOURCES = [
 // glue never touches require()/fs/self when running inside Deno or Node.
 const SF_GLUE_ENV = 'n=!!globalThis.window,o=!!globalThis.WorkerGlobalScope,a=globalThis.process?.versions?.node&&"renderer"!=globalThis.process?.type';
 
-// CPU budget: Supabase Edge Functions allow 2 s of CPU per request.
+// CPU budget: Supabase stops an Edge Function worker once it has used about 2 s of CPU
+// (HTTP 546, WORKER_RESOURCE_LIMIT), counted over every request the worker serves, and
+// requests that arrive together can share one worker. See CpuLedger.
 const BUDGET = {
   maxMovetime: 1100,      // hard cap for one search (ms)
   maxRequestMs: 1100,     // total search time allowed in one request (ms)
   hashMB: 32,
+  workerCpuMs: 1700,      // CPU all requests of one worker may use together (platform limit ~2000)
+  requestCpuMs: 15,       // reading, checking and answering one request
+  searchSetupMs: 4,       // setting up one search (options, position)
+  searchOverrunMs: 12,    // a search can run this far past its movetime
 };
+/** CPU held for each search on top of its movetime. */
+const SEARCH_EXTRA_MS = BUDGET.searchSetupMs + BUDGET.searchOverrunMs;
 
 const now = () => performance.now();
 
@@ -57,14 +65,16 @@ async function sha256Hex(bytes) {
   return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function fetchVerified(file, sources, fetchImpl) {
+async function fetchVerified(file, sources, fetchImpl, stats = {}) {
   const errors = [];
   for (const base of sources) {
     try {
       const res = await fetchImpl(base + file.name, { redirect: 'follow' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const bytes = new Uint8Array(await res.arrayBuffer());
+      const th = now();
       const hash = await sha256Hex(bytes);
+      stats.hashMs = (stats.hashMs || 0) + (now() - th);
       if (hash !== file.sha256) throw new Error('checksum mismatch');
       return bytes;
     } catch (e) {
@@ -96,6 +106,95 @@ class Mutex {
     this.tail = r.then(() => {}, () => {});
     return r;
   }
+}
+
+function abortError() {
+  const e = new Error('요청이 취소되었습니다.');
+  e.name = 'AbortError';
+  e.aborted = true;
+  return e;
+}
+
+// ------------------------------------------------------------------------------------
+// CPU ledger
+// ------------------------------------------------------------------------------------
+/**
+ * CPU account of one worker (one isolate). Every search is admitted against it before it
+ * starts, so the requests one worker serves together stay under BUDGET.workerCpuMs:
+ * analysis is shortened, review batches are cut short (the rest comes back marked busy)
+ * and work that does not fit at all is refused with a retry hint. Search time counts as
+ * CPU time: the engine is single-threaded and does not wait for I/O while it searches.
+ */
+class CpuLedger {
+  constructor(limitMs = BUDGET.workerCpuMs) {
+    this.limitMs = limitMs;
+    this.usedMs = 0;      // spent: engine start-up, finished searches, request handling
+    this.heldMs = 0;      // admitted work that is still queued or running
+    this.refused = 0;     // requests answered "busy"
+  }
+
+  free() { return Math.max(0, Math.floor(this.limitMs - this.usedMs - this.heldMs)); }
+
+  charge(ms) { if (ms > 0) this.usedMs += ms; }
+
+  /** Hold up to `want` ms if at least `min` ms are free. Returns a CpuHold or null. */
+  hold(want, min = want) {
+    const ms = Math.min(Math.max(0, Math.round(want)), this.free());
+    if (ms <= 0 || ms < min) return null;
+    this.heldMs += ms;
+    return new CpuHold(this, ms);
+  }
+
+  /** Rough time until the work admitted here is done: a retry then lands on a fresh worker. */
+  retryAfterMs() { return Math.max(250, Math.min(2500, Math.round(this.heldMs) + 200)); }
+
+  snapshot() {
+    return { limitMs: this.limitMs, usedMs: Math.round(this.usedMs), heldMs: Math.round(this.heldMs), freeMs: this.free(), refused: this.refused };
+  }
+}
+
+/** CPU time admitted for one request. Searches add what they really used to `spent`. */
+class CpuHold {
+  constructor(ledger, ms) { this.ledger = ledger; this.ms = ms; this.spent = 0; this.closed = false; }
+
+  /** Give the hold back and charge what was spent (all of it if the work failed midway). */
+  close(failed = false) {
+    if (this.closed) return;
+    this.closed = true;
+    this.ledger.heldMs = Math.max(0, this.ledger.heldMs - this.ms);
+    this.ledger.charge(failed ? Math.max(this.spent, this.ms) : this.spent);
+  }
+}
+
+/** Tools and tests run without a CPU limit. */
+const NO_LIMIT = new CpuLedger(Infinity);
+
+async function withHold(hold, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (hold) hold.close(!(e && e.aborted));
+    throw e;
+  } finally {
+    if (hold) hold.close();
+  }
+}
+
+/** One search charged to a hold. A client that went away stops it and skips the rest. */
+async function searchUnder(sf, hold, opts, signal) {
+  if (signal && signal.aborted) throw abortError();
+  const r = await sf.search({ ...opts, signal });
+  if (hold) hold.spent += r.elapsedMs + BUDGET.searchSetupMs;
+  if (signal && signal.aborted) throw abortError();
+  return r;
+}
+
+function busyResult(ledger) {
+  ledger.refused++;
+  return {
+    status: 503, busy: true, retryAfterMs: ledger.retryAfterMs(),
+    error: '서버 엔진이 다른 요청을 처리하는 중입니다. 잠시 후 다시 시도해 주세요.',
+  };
 }
 
 function withTimeout(promise, ms, what) {
@@ -144,10 +243,11 @@ class Stockfish {
     const t0 = now();
     const fetchImpl = opts.fetchImpl || ((u, i) => fetch(u, i));
     let jsBytes = opts.jsBytes, wasmBytes = opts.wasmBytes;
+    const stats = { hashMs: 0 };
     if (!jsBytes || !wasmBytes) {
       [jsBytes, wasmBytes] = await Promise.all([
-        fetchVerified(SF_FILES.js, opts.sources || SF_SOURCES, fetchImpl),
-        fetchVerified(SF_FILES.wasm, opts.sources || SF_SOURCES, fetchImpl),
+        fetchVerified(SF_FILES.js, opts.sources || SF_SOURCES, fetchImpl, stats),
+        fetchVerified(SF_FILES.wasm, opts.sources || SF_SOURCES, fetchImpl, stats),
       ]);
     }
     const tFetched = now();
@@ -159,7 +259,12 @@ class Stockfish {
       listener: (line) => sf._line(line),
     });
     await sf._handshake(opts.hashMB || BUDGET.hashMB);
-    sf.timings = { fetchMs: Math.round(tFetched - t0), initMs: Math.round(now() - tFetched) };
+    const initMs = now() - tFetched;
+    // Start-up CPU: checksums, compiling the glue and the WASM module, loading the network.
+    sf.timings = {
+      fetchMs: Math.round(tFetched - t0), hashMs: Math.round(stats.hashMs), initMs: Math.round(initMs),
+      cpuMs: Math.round(stats.hashMs + initMs + BUDGET.requestCpuMs),
+    };
     return sf;
   }
 
@@ -216,8 +321,9 @@ class Stockfish {
    * Returns { bestmove, ponder, lines[], depth, nodes, nps, elapsedMs }.
    * Scores in lines are from the side-to-move's point of view (UCI convention).
    */
-  search({ position, multiPV = 1, elo = 0, movetime = 0, depth = 0, nodes = 0, clearHash = false }) {
+  search({ position, multiPV = 1, elo = 0, movetime = 0, depth = 0, nodes = 0, clearHash = false, signal = null }) {
     return this.mutex.run(async () => {
+      if (signal && signal.aborted) throw abortError();
       if (this.broken) throw new Error('engine unavailable');
       this.setOption('MultiPV', Math.max(1, Math.min(256, multiPV | 0)));
       if (elo > 0) {
@@ -257,7 +363,10 @@ class Stockfish {
 
       const t0 = now();
       const hardMs = (mt || BUDGET.maxMovetime) + 150;
-      const stopTimer = setTimeout(() => { try { this._cmd('stop'); } catch (e) { /* ignore */ } }, hardMs);
+      const stop = () => { try { this._cmd('stop'); } catch (e) { /* ignore */ } };
+      const stopTimer = setTimeout(stop, hardMs);
+      // A client that went away does not need the rest of its search (saves worker CPU).
+      if (signal) signal.addEventListener('abort', stop, { once: true });
       let pending;
       try {
         pending = this._cmd(go);
@@ -267,6 +376,7 @@ class Stockfish {
         throw e;
       } finally {
         clearTimeout(stopTimer);
+        if (signal) signal.removeEventListener('abort', stop);
         this.listener = null;
       }
       try { await pending; } catch (e) { /* search promise errors are reported via bestmove */ }
@@ -427,6 +537,9 @@ function getLevel(id) {
   return LEVELS.find((l) => l.id === n) || LEVELS[5];
 }
 
+/** CPU held for the shallow all-moves scan of the human levels (depth 1–3: ≤ 15 ms measured in Node). */
+const HUMAN_SCAN_MS = 120;
+
 const MATE_VALUE = 100000;
 /** Side-to-move value of an info line (mate scores mapped to large numbers). */
 function lineValue(l) {
@@ -511,23 +624,31 @@ function moveTimeFor(lv, clock, stm) {
   return Math.round(Math.min(t, BUDGET.maxMovetime));
 }
 
-/** Analyse a position: multiPV lines at full strength. */
-async function analyze(sf, body) {
+/**
+ * Analyse a position: multiPV lines at full strength.
+ * env: { ledger, signal } — the worker's CPU ledger and the request's abort signal.
+ */
+async function analyze(sf, body, env = {}) {
+  const ledger = env.ledger || NO_LIMIT;
   const pos = buildPosition(body);
   if (pos.error) return { status: 400, error: pos.error };
   const multiPV = clampInt(body.multiPV, 1, 5, 1);
-  const movetime = clampInt(body.movetime, 50, BUDGET.maxMovetime, 800);
+  const want = clampInt(body.movetime, 50, BUDGET.maxMovetime, 800);
   const depth = clampInt(body.depth, 0, 40, 0);
-  const r = await sf.search({ position: pos.position, multiPV, movetime, depth });
+  // May be shortened to what is left of the worker's CPU, but not below 60 % (min 250 ms).
+  const extra = SEARCH_EXTRA_MS;
+  const hold = ledger.hold(want + extra, Math.min(want, Math.max(250, Math.round(want * 0.6))) + extra);
+  if (!hold) return busyResult(ledger);
+  const movetime = hold.ms - extra;
+  const r = await withHold(hold, () => searchUnder(sf, hold, { position: pos.position, multiPV, movetime, depth }, env.signal));
   const lines = r.lines.map((l) => toWhite(pos.stm, l));
-  return {
-    status: 200,
-    data: {
-      action: 'analyze', bestMove: r.bestmove, ponder: r.ponder,
-      eval: lines[0] ? { cp: lines[0].cp, mate: lines[0].mate, depth: lines[0].depth } : null,
-      lines, depth: r.depth, nodes: r.nodes, nps: r.nps, searchMs: r.elapsedMs,
-    },
+  const data = {
+    action: 'analyze', bestMove: r.bestmove, ponder: r.ponder,
+    eval: lines[0] ? { cp: lines[0].cp, mate: lines[0].mate, depth: lines[0].depth } : null,
+    lines, depth: r.depth, nodes: r.nodes, nps: r.nps, searchMs: r.elapsedMs,
   };
+  if (movetime < want) data.shortened = true;
+  return { status: 200, data };
 }
 
 /**
@@ -538,56 +659,88 @@ async function analyze(sf, body) {
  *   evalAfter  – evaluation after the AI move (= before the user's next move)
  *   replyBest  – best answer for the user in that position, replyPv its main line
  */
-async function playMove(sf, body, rnd = Math.random) {
+async function playMove(sf, body, rnd = Math.random, env = {}) {
+  const ledger = env.ledger || NO_LIMIT;
+  const signal = env.signal || null;
   const pos = buildPosition(body);
   if (pos.error) return { status: 400, error: pos.error };
   const lv = getLevel(body.level);
   const wantEval = body.wantEval !== false;
+  const human = lv.kind === 'human';
   const out = { action: 'move', level: lv.id, levelLabel: lv.label, levelElo: lv.elo };
   const t0 = now();
   const moverIsWhite = pos.stm === 'w';
+
+  // CPU plan, held up front: the move search (human levels: a shallow scan, then the coach
+  // evaluation) and, when the chosen move is not in the reported lines, one short search
+  // after it. Short of CPU, the after-move search gives way first (to 80 ms), then the coach
+  // evaluation (to 80 ms), then the move search (to 70 %). Unused time is released.
+  let moveMs = human ? HUMAN_SCAN_MS : moveTimeFor(lv, body.clock, pos.stm);
+  let evalMs = human && wantEval ? clampInt(body.evalMovetime, 80, 400, 240) : 0;
+  let afterMs = !wantEval ? 0 : (lv.kind === 'full' ? 80 : clampInt(body.afterMovetime, 80, 300, 200));
+  const extra = 3 * SEARCH_EXTRA_MS;
+  const want = moveMs + evalMs + afterMs + extra;
+  const least = (human ? moveMs : Math.round(moveMs * 0.7)) + (evalMs ? 80 : 0) + (afterMs ? 80 : 0) + extra;
+  const hold = ledger.hold(want, least);
+  if (!hold) return busyResult(ledger);
+  let short = want - hold.ms;
+  const giveWay = (ms, floor) => { const c = Math.min(short, Math.max(0, ms - floor)); short -= c; return ms - c; };
+  afterMs = giveWay(afterMs, Math.min(afterMs, 80));
+  evalMs = giveWay(evalMs, Math.min(evalMs, 80));
+  if (!human) moveMs = giveWay(moveMs, Math.round(moveMs * 0.7));
+  if (hold.ms < want) out.shortened = true;
+
   let top = null;          // best line of the current position (White POV)
   let chosenLine = null;   // line that starts with the chosen move, if the search produced one
-
-  if (lv.kind === 'human') {
-    // shallow search over every legal move, on a clean hash so earlier deep searches do not leak in
-    const hs = await sf.search({ position: pos.position, multiPV: 256, depth: lv.depth, clearHash: true });
-    if (!hs.bestmove) return { status: 200, data: { ...out, bestMove: null, gameOver: true, lines: [] } };
-    const pick = chooseHumanMove(hs.lines, lv, rnd) || hs.lines[0];
-    out.bestMove = pick && pick.pv ? pick.pv[0] : hs.bestmove;
-    if (wantEval) {
-      const ev = await sf.search({ position: pos.position, multiPV: 1, movetime: clampInt(body.evalMovetime, 80, 400, 240) });
-      top = toWhite(pos.stm, ev.lines[0]);
-      out.engineBest = ev.bestmove;
-      out.lines = top ? [top] : [];
-      if (top && top.pv[0] === out.bestMove) chosenLine = top;
-      out.nodes = ev.nodes; out.depth = ev.depth;
+  let afterLine = null, afterBest = null;
+  const over = await withHold(hold, async () => {
+    if (human) {
+      // shallow search over every legal move, on a clean hash so earlier deep searches do not leak in
+      const hs = await searchUnder(sf, hold, { position: pos.position, multiPV: 256, depth: lv.depth, clearHash: true }, signal);
+      if (!hs.bestmove) return true;
+      const pick = chooseHumanMove(hs.lines, lv, rnd) || hs.lines[0];
+      out.bestMove = pick && pick.pv ? pick.pv[0] : hs.bestmove;
+      if (wantEval) {
+        const ev = await searchUnder(sf, hold, { position: pos.position, multiPV: 1, movetime: evalMs }, signal);
+        top = toWhite(pos.stm, ev.lines[0]);
+        out.engineBest = ev.bestmove;
+        out.lines = top ? [top] : [];
+        if (top && top.pv[0] === out.bestMove) chosenLine = top;
+        out.nodes = ev.nodes; out.depth = ev.depth;
+      } else {
+        out.lines = [toWhite(pos.stm, pick)];
+      }
     } else {
-      out.lines = [toWhite(pos.stm, pick)];
+      const opening = lv.kind === 'full' && pos.ply < 12 && body.variety !== false;
+      const r = await searchUnder(sf, hold, {
+        position: pos.position,
+        multiPV: opening ? 3 : 1,
+        elo: lv.kind === 'elo' ? lv.uciElo : 0,
+        movetime: moveMs,
+      }, signal);
+      if (!r.bestmove) return true;
+      let chosen = r.bestmove;
+      if (opening && r.lines.length > 1) {
+        const pick = chooseOpeningMove(r.lines, rnd);
+        if (pick && pick.pv && pick.pv[0]) chosen = pick.pv[0];
+      }
+      out.bestMove = chosen;
+      out.lines = r.lines.map((l) => toWhite(pos.stm, l));
+      top = out.lines[0] || null;
+      // Limited-strength search reports the true top line but may play another move.
+      out.engineBest = top && top.pv[0] ? top.pv[0] : null;
+      chosenLine = out.lines.find((l) => l.pv[0] === chosen) || null;
+      out.nodes = r.nodes; out.depth = r.depth; out.nps = r.nps;
     }
-  } else {
-    const movetime = moveTimeFor(lv, body.clock, pos.stm);
-    const opening = lv.kind === 'full' && pos.ply < 12 && body.variety !== false;
-    const r = await sf.search({
-      position: pos.position,
-      multiPV: opening ? 3 : 1,
-      elo: lv.kind === 'elo' ? lv.uciElo : 0,
-      movetime,
-    });
-    if (!r.bestmove) return { status: 200, data: { ...out, bestMove: null, gameOver: true, lines: [] } };
-    let chosen = r.bestmove;
-    if (opening && r.lines.length > 1) {
-      const pick = chooseOpeningMove(r.lines, rnd);
-      if (pick && pick.pv && pick.pv[0]) chosen = pick.pv[0];
+    if (wantEval && top && !chosenLine) {
+      // evaluate the position after the chosen move (short full-strength search)
+      const after = await searchUnder(sf, hold, { position: positionAfter(pos.position, out.bestMove), multiPV: 1, movetime: Math.max(60, afterMs) }, signal);
+      afterLine = toWhite(moverIsWhite ? 'b' : 'w', after.lines[0]);
+      afterBest = after.bestmove;
     }
-    out.bestMove = chosen;
-    out.lines = r.lines.map((l) => toWhite(pos.stm, l));
-    top = out.lines[0] || null;
-    // Limited-strength search reports the true top line but may play another move.
-    out.engineBest = top && top.pv[0] ? top.pv[0] : null;
-    chosenLine = out.lines.find((l) => l.pv[0] === chosen) || null;
-    out.nodes = r.nodes; out.depth = r.depth; out.nps = r.nps;
-  }
+    return false;
+  });
+  if (over) return { status: 200, data: { ...out, bestMove: null, gameOver: true, lines: [] } };
 
   if (wantEval && top) {
     out.eval = { cp: top.cp, mate: top.mate, depth: top.depth };
@@ -595,48 +748,60 @@ async function playMove(sf, body, rnd = Math.random) {
       out.evalAfter = { cp: chosenLine.cp, mate: mateAfterMove(chosenLine.mate, moverIsWhite), depth: chosenLine.depth };
       out.replyBest = chosenLine.pv[1] || null;
       out.replyPv = chosenLine.pv.slice(1, 13);
+    } else if (afterLine) {
+      out.evalAfter = { cp: afterLine.cp, mate: afterLine.mate, depth: afterLine.depth };
+      out.replyBest = afterBest;
+      out.replyPv = afterLine.pv.slice(0, 12);
     } else {
-      // evaluate the position after the chosen move (short full-strength search)
-      const after = await sf.search({ position: positionAfter(pos.position, out.bestMove), multiPV: 1, movetime: clampInt(body.afterMovetime, 80, 300, 200) });
-      const l = toWhite(moverIsWhite ? 'b' : 'w', after.lines[0]);
-      if (l) {
-        out.evalAfter = { cp: l.cp, mate: l.mate, depth: l.depth };
-        out.replyBest = after.bestmove;
-        out.replyPv = l.pv.slice(0, 12);
-      } else {
-        out.evalAfter = null;
-        out.replyBest = null;
-      }
+      out.evalAfter = null;
+      out.replyBest = null;
     }
   }
   out.searchMs = Math.round(now() - t0);
   return { status: 200, data: out };
 }
 
-/** Evaluate several positions (game review). */
-async function evaluateBatch(sf, body) {
+/**
+ * Evaluate several positions (game review). Positions that do not fit in what is left of
+ * the worker's CPU come back as { busy: true } (with partial: true) for the client to resend.
+ */
+async function evaluateBatch(sf, body, env = {}) {
+  const ledger = env.ledger || NO_LIMIT;
   const list = Array.isArray(body.positions) ? body.positions.slice(0, 8) : [];
   if (!list.length) return { status: 400, error: 'positions 배열이 필요합니다.' };
   const per = Math.max(60, Math.min(clampInt(body.movetime, 60, 600, 220), Math.floor(BUDGET.maxRequestMs / list.length)));
+  const multiPV = clampInt(body.multiPV, 1, 2, 1);
+  const items = list.map((item) => buildPosition(typeof item === 'string' ? { fen: item } : (item || {})));
+  const valid = items.filter((p) => !p.error).length;
+  const cost = per + SEARCH_EXTRA_MS;
+  const fit = Math.min(valid, Math.floor(ledger.free() / cost));
+  if (valid && !fit) return busyResult(ledger);
+  const hold = fit ? ledger.hold(fit * cost) : null;
   const results = [];
-  for (const item of list) {
-    const pos = buildPosition(typeof item === 'string' ? { fen: item } : (item || {}));
-    if (pos.error) { results.push({ error: pos.error }); continue; }
-    const r = await sf.search({ position: pos.position, multiPV: clampInt(body.multiPV, 1, 2, 1), movetime: per });
-    const lines = r.lines.map((l) => toWhite(pos.stm, l));
-    results.push({
-      bestMove: r.bestmove,
-      eval: lines[0] ? { cp: lines[0].cp, mate: lines[0].mate, depth: lines[0].depth } : null,
-      lines,
-      gameOver: !r.bestmove,
-    });
-  }
-  return { status: 200, data: { action: 'evaluate', results, movetime: per } };
+  let searched = 0, skipped = 0;
+  await withHold(hold, async () => {
+    for (const pos of items) {
+      if (pos.error) { results.push({ error: pos.error }); continue; }
+      if (searched >= fit) { results.push({ busy: true }); skipped++; continue; }
+      searched++;
+      const r = await searchUnder(sf, hold, { position: pos.position, multiPV, movetime: per }, env.signal);
+      const lines = r.lines.map((l) => toWhite(pos.stm, l));
+      results.push({
+        bestMove: r.bestmove,
+        eval: lines[0] ? { cp: lines[0].cp, mate: lines[0].mate, depth: lines[0].depth } : null,
+        lines,
+        gameOver: !r.bestmove,
+      });
+    }
+  });
+  const data = { action: 'evaluate', results, movetime: per };
+  if (skipped) { data.partial = true; data.retryAfterMs = ledger.retryAfterMs(); }
+  return { status: 200, data };
 }
 
 const CORE = {
   API_VERSION, SF_VERSION, SF_FILES, SF_SOURCES, BUDGET, LEVELS, START_FEN,
-  Stockfish, getLevel, normalizeFen, buildPosition, parseInfo,
+  Stockfish, CpuLedger, NO_LIMIT, getLevel, normalizeFen, buildPosition, parseInfo,
   chooseHumanMove, chooseOpeningMove, lineValue, analyze, playMove, evaluateBatch, moveTimeFor, positionAfter, mateAfterMove,
 };
 
@@ -653,21 +818,41 @@ const CORS_HEADERS = {
 let enginePromise = null;
 let engineError = null;
 
+/**
+ * CPU limit of this worker. Supabase's hosted runtime (SB_REGION / SB_EXECUTION_ID are set
+ * there) stops a worker at ~2 s of CPU; a plain Deno server has no such limit.
+ * ENGINE_WORKER_CPU_MS overrides it (0 = no limit).
+ */
+function workerCpuLimit() {
+  const env = (k) => { try { return Deno.env.get(k); } catch (e) { return undefined; } };
+  const set = env('ENGINE_WORKER_CPU_MS');
+  if (set !== undefined && set !== '') { const n = Number(set); return n > 0 ? n : Infinity; }
+  return env('SB_REGION') || env('SB_EXECUTION_ID') ? CORE.BUDGET.workerCpuMs : Infinity;
+}
+// One worker = one isolate = one ledger: requests served together share the CPU limit.
+const LEDGER = new CORE.CpuLedger(workerCpuLimit());
+
 function getEngine() {
   if (!enginePromise) {
     enginePromise = CORE.Stockfish.create().then(
-      (sf) => { engineError = null; return sf; },
+      (sf) => { engineError = null; LEDGER.charge(sf.timings.cpuMs); return sf; },
       (e) => { engineError = String((e && e.message) || e); enginePromise = null; throw e; },
     );
   }
   return enginePromise;
 }
 
-function json(status, obj) {
+function json(status, obj, extraHeaders) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(extraHeaders || {}) },
   });
+}
+
+/** 503 with a retry hint: this worker has no CPU left for the request (a retry gets a fresh one). */
+function busy(r) {
+  return json(503, { ok: false, busy: true, error: r.error, retryAfterMs: r.retryAfterMs },
+    { 'Retry-After': String(Math.max(1, Math.ceil(r.retryAfterMs / 1000))) });
 }
 
 const errText = (e) => String((e && e.message) || e).slice(0, 300);
@@ -713,11 +898,13 @@ async function handle(req) {
     } else {
       info.engineReady = !!enginePromise && !engineError;
     }
+    info.cpu = LEDGER.snapshot();
     info.elapsedMs = Math.round(performance.now() - t0);
     return json(200, info);
   }
 
   if (req.method !== 'POST') return json(405, { ok: false, error: 'GET 또는 POST만 지원합니다.' });
+  LEDGER.charge(CORE.BUDGET.requestCpuMs);
 
   let body;
   try {
@@ -747,11 +934,14 @@ async function handle(req) {
     return json(503, { ok: false, error: '엔진을 불러오지 못했습니다: ' + errText(e) });
   }
 
+  // The request's signal fires when the client goes away: its search stops early.
+  const env = { ledger: LEDGER, signal: req.signal || null };
   try {
     let r;
-    if (action === 'move') r = await CORE.playMove(sf, body);
-    else if (action === 'analyze') r = await CORE.analyze(sf, body);
-    else r = await CORE.evaluateBatch(sf, body);
+    if (action === 'move') r = await CORE.playMove(sf, body, undefined, env);
+    else if (action === 'analyze') r = await CORE.analyze(sf, body, env);
+    else r = await CORE.evaluateBatch(sf, body, env);
+    if (r.busy) return busy(r);
     if (r.error) return json(r.status || 400, { ok: false, error: r.error });
     const elapsedMs = Math.round(performance.now() - t0);
     if (legacy) {
@@ -762,6 +952,7 @@ async function handle(req) {
     }
     return json(200, { ok: true, ...r.data, engine: sf.name, version: CORE.API_VERSION, elapsedMs });
   } catch (e) {
+    if (e && e.aborted) return json(499, { ok: false, error: '요청이 취소되었습니다.' });
     if (sf.broken) enginePromise = null;
     return json(500, { ok: false, error: '엔진 실행 오류: ' + errText(e) });
   }

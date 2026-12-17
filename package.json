@@ -1,15 +1,18 @@
 {
   "name": "chess-engine-server",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "private": true,
-  "description": "Stockfish 19 chess engine API for Supabase Edge Functions (12 difficulty levels)",
+  "description": "Chess Studio server for Supabase Edge Functions: Stockfish 19 engine API (12 levels) and online play (friend rooms, matchmaking, ratings)",
   "license": "GPL-3.0-or-later",
   "scripts": {
-    "build": "node server/build.js",
+    "build": "node server/build.js && node server/build-online.js",
     "fetch-stockfish": "node tools/fetch-stockfish.js",
-    "test": "node server/build.js && node tools/fetch-stockfish.js && node tests/server-smoke.js",
+    "test": "npm run build && node tools/fetch-stockfish.js && node tests/server-smoke.js && node tests/engine-budget.test.js && node tests/online-logic.test.js",
+    "test:http": "node tests/engine-http.test.js",
+    "test:online": "node tests/online-server.test.js",
     "calibrate": "node server/build.js && node tools/calibrate.js",
     "puzzles": "node server/build.js && node tools/make-puzzles.js",
-    "deploy": "supabase functions deploy chess-engine --no-verify-jwt"
+    "deploy": "supabase functions deploy chess-engine --no-verify-jwt",
+    "deploy:online": "supabase functions deploy chess-online --no-verify-jwt"
   }
 }

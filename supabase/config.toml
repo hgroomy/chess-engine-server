@@ -4,3 +4,7 @@ project_id = "chess-engine-server"
 [functions.chess-engine]
 # The PWA calls the function without a key (public engine API).
 verify_jwt = false
+
+[functions.chess-online]
+# Guests are identified by their own device id + secret, not by Supabase Auth.
+verify_jwt = false

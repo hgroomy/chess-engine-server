@@ -1,4 +1,3 @@
-// Copy of chess-engine-pwa/js/chess-rules.js — the referee for tools/calibrate.js and tools/make-puzzles.js.
 /*
  * chess-rules.js — chess rules for the PWA (no search, no engine).
  * 0x88 board, legal move generation, SAN/UCI, FEN validation, repetition,
