@@ -1,0 +1,12 @@
+import { Engine, Board, moveToUCI } from './engine/engine-esm.js';
+const b = new Board();
+const initial = b.getFEN();
+if (initial !== 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1') throw new Error('Initial FEN mismatch: '+initial);
+const moves = b.genLegalMoves();
+if (moves.length !== 20) throw new Error('Expected 20 legal opening moves, got '+moves.length);
+const e = new Engine(()=>{});
+e.tt.resize(8);
+const r = e.go({depth:4,timeMs:1500,multiPV:2,useBook:false,allowBook:false});
+if (!r.bestMove || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(r.bestMove)) throw new Error('Invalid best move: '+JSON.stringify(r));
+if (!r.lines?.length) throw new Error('No analysis lines');
+console.log(JSON.stringify({fen:initial,legalMoves:moves.length,bestMove:r.bestMove,lines:r.lines.map(x=>({depth:x.depth,score:x.score,uci:x.uci})),nodes:e.nodes,ttMB:8}));

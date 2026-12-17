@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: chess-engine
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HASH_MB
+        value: "8"
+      - key: MAX_TIME_MS
+        value: "8000"
+      - key: ENGINE_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGIN
+        value: "*"
