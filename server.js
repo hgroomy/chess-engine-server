@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { Engine, Board, getDifficultyLevel } from './engine/engine-esm.js';
+import { Engine, Board, getDifficultyLevel } from './engine-esm.js';
 
 const PORT = Number(process.env.PORT || 10000);
 const HOST = '0.0.0.0';

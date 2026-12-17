@@ -1,4 +1,4 @@
-import { Engine, Board, moveToUCI } from './engine/engine-esm.js';
+import { Engine, Board, moveToUCI } from './engine-esm.js';
 const b = new Board();
 const initial = b.getFEN();
 if (initial !== 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1') throw new Error('Initial FEN mismatch: '+initial);
