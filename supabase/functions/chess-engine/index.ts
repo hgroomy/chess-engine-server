@@ -24,7 +24,7 @@
  * runtime from public mirrors and verified against pinned SHA-256 hashes before use.
  */
 
-const API_VERSION = '5.1.0';
+const API_VERSION = '5.1.1';
 
 const SF_VERSION = '19.0.2';
 const SF_FILES = {
@@ -238,6 +238,37 @@ function parseInfo(line) {
   return o;
 }
 
+/**
+ * The info lines of a limited-strength search (UCI_LimitStrength), up to the last print
+ * that is surely a full-strength result.
+ *
+ * Stockfish searches at full strength and picks a weaker move on the side. It prints the
+ * lines after each completed iteration; when the pick is not its top line, it swaps the pick
+ * into first place after the search and prints the lines again (iterative_deepening, then
+ * output_pv). That last print shows the pick as the top line: with a real score when the
+ * pick was among the lines it searched last, else with an older score one ply shallower, or
+ * 0 when it has none. Taken as the top line it made a hanging queen look like 0.00 and the
+ * best move.
+ *
+ * A search stopped by its movetime does not print its unfinished iteration, so that closing
+ * print can also look like a new, deeper top line. A pick shown first right after a print
+ * that showed another move is therefore set aside, and the top line is the print before it
+ * (the last completed iteration). When it was a real new top line, only a little depth is lost.
+ * The caller evaluates the pick separately. Returns infos itself when nothing is set aside.
+ */
+function withoutPickReprint(infos, bestmove) {
+  if (!bestmove) return infos;
+  let last = -1, prev = -1;
+  for (let i = infos.length - 1; i >= 0 && prev < 0; i--) {
+    if (infos[i].multipv !== 1) continue;
+    if (last < 0) last = i; else prev = i;
+  }
+  if (prev < 0) return infos;
+  const first = (l) => (l.pv && l.pv[0]) || null;
+  if (first(infos[last]) !== bestmove || first(infos[prev]) === bestmove) return infos;
+  return infos.slice(0, last);
+}
+
 class Stockfish {
   static async create(opts = {}) {
     const t0 = now();
@@ -319,7 +350,9 @@ class Stockfish {
   /**
    * Run one search. position: UCI position string ("startpos moves ..." / "fen ... moves ...").
    * Returns { bestmove, ponder, lines[], depth, nodes, nps, elapsedMs }.
-   * Scores in lines are from the side-to-move's point of view (UCI convention).
+   * Scores in lines are from the side-to-move's point of view (UCI convention). With elo > 0
+   * the lines are still full-strength results; bestmove may be a weaker move that is not
+   * among them (see withoutPickReprint).
    */
   search({ position, multiPV = 1, elo = 0, movetime = 0, depth = 0, nodes = 0, clearHash = false, signal = null }) {
     return this.mutex.run(async () => {
@@ -335,16 +368,13 @@ class Stockfish {
       if (clearHash) this.clearHash();
       this._cmd('position ' + position);
 
-      const byPv = new Map();
+      const infos = [];   // every scored info line, in the order Stockfish printed them
       let bestmove = null, ponder = null, lastInfo = null;
       const done = new Promise((resolve) => {
         this.listener = (line) => {
           if (line.startsWith('info ')) {
             const inf = parseInfo(line);
-            if (inf) {
-              lastInfo = inf;
-              if (!inf.bound || !byPv.has(inf.multipv)) byPv.set(inf.multipv, inf);
-            }
+            if (inf) { lastInfo = inf; infos.push(inf); }
           } else if (line.startsWith('bestmove')) {
             const p = line.split(/\s+/);
             bestmove = p[1] && p[1] !== '(none)' ? p[1] : null;
@@ -382,6 +412,9 @@ class Stockfish {
       try { await pending; } catch (e) { /* search promise errors are reported via bestmove */ }
       this.searches++;
 
+      const shown = elo > 0 ? withoutPickReprint(infos, bestmove) : infos;
+      const byPv = new Map();
+      for (const inf of shown) if (!inf.bound || !byPv.has(inf.multipv)) byPv.set(inf.multipv, inf);
       const lines = [...byPv.values()].sort((a, b) => a.multipv - b.multipv);
       return {
         bestmove, ponder, lines,
@@ -727,7 +760,9 @@ async function playMove(sf, body, rnd = Math.random, env = {}) {
       out.bestMove = chosen;
       out.lines = r.lines.map((l) => toWhite(pos.stm, l));
       top = out.lines[0] || null;
-      // Limited-strength search reports the true top line but may play another move.
+      // A limited-strength search searches at full strength and plays a weaker pick: its
+      // lines are full-strength (search() drops the reprint of the pick), so they give the
+      // coach the true best move. A pick that is not among them is evaluated below.
       out.engineBest = top && top.pv[0] ? top.pv[0] : null;
       chosenLine = out.lines.find((l) => l.pv[0] === chosen) || null;
       out.nodes = r.nodes; out.depth = r.depth; out.nps = r.nps;
@@ -803,6 +838,7 @@ const CORE = {
   API_VERSION, SF_VERSION, SF_FILES, SF_SOURCES, BUDGET, LEVELS, START_FEN,
   Stockfish, CpuLedger, NO_LIMIT, getLevel, normalizeFen, buildPosition, parseInfo,
   chooseHumanMove, chooseOpeningMove, lineValue, analyze, playMove, evaluateBatch, moveTimeFor, positionAfter, mateAfterMove,
+  withoutPickReprint,
 };
 
 // ------------------------------------------------------------------------------------

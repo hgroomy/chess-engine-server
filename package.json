@@ -1,13 +1,13 @@
 {
   "name": "chess-engine-server",
-  "version": "5.1.0",
+  "version": "5.1.1",
   "private": true,
   "description": "Chess Studio server for Supabase Edge Functions: Stockfish 19 engine API (12 levels) and online play (friend rooms, matchmaking, ratings)",
   "license": "GPL-3.0-or-later",
   "scripts": {
     "build": "node server/build.js && node server/build-online.js",
     "fetch-stockfish": "node tools/fetch-stockfish.js",
-    "test": "npm run build && node tools/fetch-stockfish.js && node tests/server-smoke.js && node tests/engine-budget.test.js && node tests/online-logic.test.js",
+    "test": "npm run build && node tools/fetch-stockfish.js && node tests/server-smoke.js && node tests/engine-budget.test.js && node tests/engine-coach.test.js && node tests/online-logic.test.js",
     "test:http": "node tests/engine-http.test.js",
     "test:online": "node tests/online-server.test.js",
     "calibrate": "node server/build.js && node tools/calibrate.js",

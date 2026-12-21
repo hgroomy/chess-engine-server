@@ -11,7 +11,7 @@
 - 배포 파일: `supabase/functions/chess-engine/index.ts`(42KB), `supabase/functions/chess-online/index.ts`(58KB) — 각각 한 파일, 외부 import 없음
 - 데이터베이스: `supabase/migrations/20261217120000_chess_online.sql` (테이블 3개 + 함수 11개)
 - 현재 배포 (Verify JWT 꺼짐):
-  - `https://yinpwinhrdfrtidpxqlb.supabase.co/functions/v1/chess-engine` (API 5.1.0)
+  - `https://yinpwinhrdfrtidpxqlb.supabase.co/functions/v1/chess-engine` (API 5.1.1)
   - `https://yinpwinhrdfrtidpxqlb.supabase.co/functions/v1/chess-online` (1.0.0, PWA는 `?forceFunctionRegion=ap-southeast-2` 로 데이터베이스 옆에서 실행)
 
 ## 배포
@@ -72,6 +72,8 @@ Supabase는 워커 하나가 CPU를 약 2초 쓰면 그 워커를 멈추고 진�
 응답: `bestMove`(AI가 둘 수), `engineBest`(최강 엔진이 본 최선수), `eval`(AI 차례 포지션 평가 = 사용자 수 직후),
 `evalAfter`(AI 수 직후 평가), `replyBest`/`replyPv`(사용자에게 가장 좋은 다음 수와 수순), `lines`, `depth`, `searchMs`.
 코치 기능은 이 값들로 동작하므로 기기에서는 따로 탐색하지 않습니다.
+중급~슈퍼 GM 단계(Stockfish `UCI_LimitStrength`)에서 AI가 일부러 약한 수를 두어도 `eval`·`engineBest`·`lines`는 전력 탐색 결과이고,
+그 수가 최선수가 아니면 `evalAfter`·`replyBest`·`replyPv`는 그 수를 둔 뒤의 국면을 따로 전력 탐색해 얻습니다.
 
 ### `action: "analyze"` (분석·힌트)
 ```json
@@ -110,7 +112,7 @@ Supabase는 워커 하나가 CPU를 약 2초 쓰면 그 워커를 멈추고 진�
 ```sh
 npm run fetch-stockfish   # 테스트용 Stockfish 파일을 tools/vendor/ 에 받기 (해시 검증)
 npm run build             # server/src → chess-engine/index.ts (+ Node용 core.cjs), server/online → chess-online/index.ts + 마이그레이션
-npm test                  # 빌드 + 12단계·분석·배치·오류 스모크 테스트 + CPU 장부 테스트 + 온라인 규칙 테스트
+npm test                  # 빌드 + 12단계·분석·배치·오류 스모크 테스트 + CPU 장부 테스트 + 코치 데이터 테스트 + 온라인 규칙 테스트
 npm run test:http -- --url=https://<ref>.supabase.co/functions/v1/chess-engine   # 배포된 엔진에 HTTP 검사 (동시 요청 포함)
 npm run calibrate -- --a=3 --b=4 --games=20   # 단계끼리 대국시켜 점수·Elo 차이 측정
 npm run puzzles -- --out=../chess-engine-pwa/js/puzzles.js   # 퍼즐을 Stockfish로 검증해 PWA용 파일 생성

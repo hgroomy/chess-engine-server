@@ -7,6 +7,7 @@
 const args = Object.fromEntries(process.argv.slice(2).map((a) => { const m = a.match(/^--([^=]+)=?(.*)$/); return m ? [m[1], m[2] || true] : [a, true]; }));
 const URL_ = args.url || 'http://127.0.0.1:8011/';
 const LIMITED = !!args.limited;
+const { API_VERSION } = require('../server/build/core.cjs');   // the deployed function must match the source
 
 let passed = 0, failed = 0;
 const ok = (cond, msg) => { if (cond) { passed++; console.log('  ✓ ' + msg); } else { failed++; console.log('  ✗ ' + msg); } };
@@ -24,7 +25,7 @@ async function post(body, headers = { 'Content-Type': 'text/plain;charset=UTF-8'
   console.log('info');
   let res = await fetch(URL_ + (URL_.includes('?') ? '&' : '?') + 'warm=1');
   const info = await res.json();
-  ok(res.status === 200 && info.ok && info.version === '5.1.0', `GET ?warm=1 → ${info.service} ${info.version}`);
+  ok(res.status === 200 && info.ok && info.version === API_VERSION, `GET ?warm=1 → ${info.service} ${info.version}`);
   ok(info.engineReady === true && info.timings && info.timings.cpuMs > 0, `engine loads (start-up CPU ${info.timings && info.timings.cpuMs} ms)`);
   ok(info.cpu && 'usedMs' in info.cpu && 'freeMs' in info.cpu, `info reports the worker CPU ledger (${JSON.stringify(info.cpu)})`);
   ok(info.budget && info.budget.workerCpuMs === 1700, 'budget published');
